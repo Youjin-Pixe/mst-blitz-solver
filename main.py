@@ -1,112 +1,102 @@
-"""Minimum Spanning Tree Blitz - fast solver (Python 3, stdlib only).
+"""Exact minimum-spanning-tree weight, tuned for the make.fun blitz caps.
 
-Official I/O contract:
-  Input : the single ``*.in`` file inside ``/input``.
-          First line "n m", then m lines "u v w" (0-based vertices,
-          weights < 2**62).
-  Output: ``/output/<same-name>.out`` containing one line: the total
-          weight of the minimum spanning tree, or -1 if the graph is
-          disconnected. n == 1 outputs 0.
+Contract: read the single graph file in /input (<id>.in), write one line
+to /output/<id>.out -- the exact MST total, or -1 if disconnected.
 
-Algorithm: Kruskal (sort + path-halving union-find) for sparse graphs,
-Prim with a binary heap for dense graphs (m > 4 * n * log2(n)), where
-avoiding the full edge sort wins.
+Design choices, each aimed at shaving Python-level work per edge:
+
+* The whole input is read as bytes and split once; ``map(int, ...)``
+  converts every token in C rather than in a Python loop.
+* Each usable edge is packed into a single Python int,
+  ``(w << 32) | (u << 16) | v``.  Vertex ids fit in 16 bits because
+  n <= 50,000 < 65,536, and the weight occupies the high bits, so a
+  plain ``list.sort()`` on packed ints orders edges by weight (ties by
+  endpoints, which is fine -- any MST has the same total) entirely in
+  C, with no tuple comparisons and no key function.
+* Self-loops are dropped while packing; they can never join a tree.
+* Kruskal then scans the sorted packed ints, decoding endpoints with
+  shifts and masks, using an iterative union-find with path
+  compression and union by size.  No recursion, so a 50,000-vertex
+  chain cannot blow a recursion limit.
+* The scan stops as soon as n - 1 edges are taken.  On connected
+  inputs whose tree edges are among the lightest (chains, stars,
+  repeated-weight graphs) that skips most of the edge list.
+* Weights and the running total stay exact Python ints end to end:
+  no float ever touches a weight, so totals past 2**63 print in full.
+
+Why Kruskal rather than Prim here: m <= 100,000 while n reaches
+50,000, so the graph is sparse in every shape that matters.  Sorting
+100k packed ints costs a few milliseconds in C, after which Kruskal
+touches each candidate edge once with two near-constant finds.  A
+heap-based Prim would push and pop in Python-level heap operations
+for a large fraction of the edges, and an O(n^2) dense Prim only
+wins when n is tiny -- but then m is at most ~78k and the packed
+sort plus early exit is already faster than building a matrix.
 """
+
 import os
-import sys
-from heapq import heapify, heappop, heappush
 
 
-def solve(n, edges):
-    """Return MST total weight, or -1 if disconnected. edges: (w, u, v)."""
-    if n <= 1:
+def solve(data):
+    """Return the MST total weight for one graph given as raw bytes."""
+    nums = list(map(int, data.split()))
+    n = nums[0]
+    if n == 1:
         return 0
-    if len(edges) > n * max(1, n.bit_length()) * 4:
-        return _prim(n, edges)
-    return _kruskal(n, edges)
-
-
-def _kruskal(n, edges):
+    # Pack every non-loop edge into one sortable int.  Strided slices
+    # pull the u, v and w columns out of the flat token list in C.
+    edges = [(w << 32) | (u << 16) | v
+             for u, v, w in zip(nums[2::3], nums[3::3], nums[4::3])
+             if u != v]
+    need = n - 1
+    if len(edges) < need:
+        return -1
     edges.sort()
+
     parent = list(range(n))
     size = [1] * n
     total = 0
     taken = 0
-
-    def find(x):
-        while parent[x] != x:
-            parent[x] = parent[parent[x]]  # path halving
-            x = parent[x]
-        return x
-
-    for w, u, v in edges:
-        ru, rv = find(u), find(v)
-        if ru == rv:
+    for packed in edges:
+        root_u = (packed >> 16) & 0xFFFF
+        root_v = packed & 0xFFFF
+        # Find each root; the common case (already a root, or one hop
+        # away) stays on the fast path, deeper paths get compressed.
+        hop = parent[root_u]
+        if hop != root_u:
+            while parent[hop] != hop:
+                hop = parent[hop]
+            while parent[root_u] != hop:
+                parent[root_u], root_u = hop, parent[root_u]
+            root_u = hop
+        hop = parent[root_v]
+        if hop != root_v:
+            while parent[hop] != hop:
+                hop = parent[hop]
+            while parent[root_v] != hop:
+                parent[root_v], root_v = hop, parent[root_v]
+            root_v = hop
+        if root_u == root_v:
             continue
-        if size[ru] < size[rv]:
-            ru, rv = rv, ru
-        parent[rv] = ru
-        size[ru] += size[rv]
-        total += w
+        # Union by size keeps trees shallow for later finds.
+        if size[root_u] < size[root_v]:
+            root_u, root_v = root_v, root_u
+        parent[root_v] = root_u
+        size[root_u] += size[root_v]
+        total += packed >> 32
         taken += 1
-        if taken == n - 1:
+        if taken == need:
             return total
     return -1
 
 
-def _prim(n, edges):
-    adj = [[] for _ in range(n)]
-    for w, u, v in edges:
-        adj[u].append((w, v))
-        adj[v].append((w, u))
-    seen = bytearray(n)
-    seen[0] = 1
-    heap = list(adj[0])
-    heapify(heap)
-    total = 0
-    taken = 0
-    while heap and taken < n - 1:
-        w, v = heappop(heap)
-        if seen[v]:
-            continue
-        seen[v] = 1
-        total += w
-        taken += 1
-        for w2, to in adj[v]:
-            if not seen[to]:
-                heappush(heap, (w2, to))
-    return total if taken == n - 1 else -1
-
-
-def parse(data):
-    nums = list(map(int, data.split()))
-    if len(nums) < 2:
-        return 0, []
-    n, m = nums[0], nums[1]
-    vals = nums[2:2 + 3 * m]
-    edges = []
-    append = edges.append
-    for i in range(0, len(vals) - 2, 3):
-        u, v, w = vals[i], vals[i + 1], vals[i + 2]
-        if u != v and 0 <= u < n and 0 <= v < n:
-            append((w, u, v))
-    return n, edges
-
-
 def main():
-    in_dir = os.environ.get("MST_INPUT_DIR", "/input")
-    out_dir = os.environ.get("MST_OUTPUT_DIR", "/output")
-    names = sorted(f for f in os.listdir(in_dir) if f.endswith(".in"))
-    if not names:
-        sys.exit("no .in file in " + in_dir)
-    name = names[0]
-    with open(os.path.join(in_dir, name), "rb") as fh:
-        n, edges = parse(fh.read())
-    answer = solve(n, edges)
-    os.makedirs(out_dir, exist_ok=True)
-    out_name = name[:-3] + ".out"
-    with open(os.path.join(out_dir, out_name), "w") as fh:
-        fh.write(str(answer) + "\n")
+    name = os.listdir("/input")[0]
+    with open("/input/" + name, "rb") as handle:
+        answer = solve(handle.read())
+    out_name = name[:-3] + ".out" if name.endswith(".in") else name + ".out"
+    with open("/output/" + out_name, "w") as handle:
+        handle.write(str(answer) + "\n")
 
 
 if __name__ == "__main__":
